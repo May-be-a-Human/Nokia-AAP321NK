@@ -1,0 +1,438 @@
+#!/usr/bin/env ucode
+'use strict';
+
+import { popen, readfile, writefile, unlink, stdin } from 'fs';
+import { connect } from 'ubus';
+import { sha256 } from 'digest';
+import * as uci from 'uci';
+
+function b64url_esc(s) {
+	return replace(replace(replace(s, '+', '-'), '/', '_'), '=', '.');
+}
+
+function sha256_b64(str) {
+	let hex = sha256(str);
+	return b64enc(hexdec(hex));
+}
+
+function sha256_url(a, b) {
+	return b64url_esc(sha256_b64(`${a}:${b}`));
+}
+
+function run_cmd(cmd) {
+	let p = popen(cmd, 'r');
+	if (!p) return '';
+	let out = p.read('all');
+	p.close();
+	return out || '';
+}
+
+function get_cfg() {
+	let ctx = uci.cursor();
+	ctx.load('odu');
+	return {
+		mode: ctx.get('odu', 'settings', 'mode') || 'auto',
+		url: ctx.get('odu', 'settings', 'url') || '',
+		username: ctx.get('odu', 'settings', 'username') || 'admin',
+		password: ctx.get('odu', 'settings', 'password') || '',
+		poll_interval: int(ctx.get('odu', 'settings', 'poll_interval') || 10),
+		fallback_url: ctx.get('odu', 'settings', 'fallback_url') || '',
+		fallback_username: ctx.get('odu', 'settings', 'fallback_username') || '',
+		fallback_password: ctx.get('odu', 'settings', 'fallback_password') || ''
+	};
+}
+
+function normalize_url(u) {
+	if (!u) return '';
+	u = replace(trim(u), /\/+$/, '');
+	if (!match(u, /^https?:\/\//))
+		u = `https://${u}`;
+	return u;
+}
+
+function get_local_info(conn) {
+	let route_out = run_cmd('ip route show default');
+	let m = match(route_out, /default via ([0-9.]+) dev (\S+)/);
+	let gw = m ? m[1] : '';
+	let up_dev = m ? m[2] : '';
+
+	let up_ip = '';
+	if (up_dev) {
+		let ip_out = run_cmd(`ip -4 -o addr show dev ${up_dev} 2>/dev/null`);
+		let im = match(ip_out, /inet ([0-9.]+)\//);
+		if (im) up_ip = im[1];
+	}
+
+	let up_proto = 'unknown';
+	let iface_dump = conn?.call('network.interface', 'dump');
+	if (type(iface_dump?.interface) == 'array') {
+		for (let iface in iface_dump.interface) {
+			if (iface.l3_device == up_dev || iface.device == up_dev) {
+				up_proto = `${iface.interface} (${iface.proto})`;
+				break;
+			}
+		}
+	}
+
+	let clients = [];
+	let leases = readfile('/tmp/dhcp.leases') || '';
+	let lease_map = {};
+	for (let line in split(leases, '\n')) {
+		let parts = split(trim(line), /\s+/);
+		if (length(parts) >= 4) {
+			lease_map[parts[2]] = { mac: parts[1], name: parts[3] == '*' ? 'Unknown' : parts[3] };
+		}
+	}
+
+	let neigh = run_cmd('ip -4 neigh show dev br-lan 2>/dev/null');
+	for (let line in split(neigh, '\n')) {
+		let nm = match(line, /^([0-9.]+)\s+lladdr\s+([0-9a-f:]+)\s+(\S+)/);
+		if (nm && nm[3] != 'FAILED') {
+			let l = lease_map[nm[1]];
+			push(clients, {
+				hostname: l ? l.name : 'Unknown',
+				ip: nm[1],
+				mac: nm[2],
+				host_ip: '10.111.222.1',
+				iface: 'br-lan',
+				source: 'Router LAN'
+			});
+		}
+	}
+
+	let br_out = run_cmd('ip -4 -o addr show dev br-lan 2>/dev/null');
+	let bm = match(br_out, /inet ([0-9.]+)\//);
+	let lan_ip = bm ? bm[1] : '';
+	for (let c in clients) c.host_ip = lan_ip;
+
+	return {
+		upstream_dev: up_dev,
+		upstream_ip: up_ip,
+		upstream_gw: gw,
+		upstream_proto: up_proto,
+		router_lan_ip: lan_ip,
+		clients: clients
+	};
+}
+
+const URL_CACHE = '/tmp/.odu_url_cache';
+const STATIC_CACHE = '/tmp/.odu_static_cache.json';
+const STATUS_CACHE = '/tmp/.odu_status_cache.json';
+
+function read_json_file(path) {
+	let raw = readfile(path);
+	if (!raw) return null;
+	try { return json(raw); } catch(e) { return null; }
+}
+
+function write_json_file(path, obj) {
+	writefile(path, sprintf('%J', obj));
+}
+
+function probe_nokia(base) {
+	let res = run_cmd(`curl -sk --max-time 2 "${base}/login_web_app.cgi?nonce" 2>/dev/null`);
+	if (index(res, '"nonce"') >= 0)
+		return true;
+	return false;
+}
+
+function detect_odu_url(cfg, local_info, skip_cache) {
+	let trace = [];
+
+	if (cfg.mode == 'manual') {
+		let u = normalize_url(cfg.url);
+		if (u) {
+			let ok = probe_nokia(u);
+			push(trace, { trial: 'manual', target: u, result: ok ? 'matched' : 'unreachable' });
+			if (ok) return { url: u, used_fallback: false, trials_attempted: 1, trace: trace };
+		} else {
+			push(trace, { trial: 'manual', target: 'none', result: 'manual URL not configured' });
+		}
+		return { url: '', used_fallback: false, trials_attempted: 1, trace: trace };
+	}
+
+	if (!skip_cache) {
+		let cached_u = trim(readfile(URL_CACHE) || '');
+		if (cached_u && probe_nokia(cached_u)) {
+			push(trace, { trial: 'cache', target: cached_u, result: 'matched' });
+			return { url: cached_u, used_fallback: false, trials_attempted: 0, trace: trace };
+		}
+	}
+
+	let max_trials = 3;
+	for (let t = 1; t <= max_trials; t++) {
+		let candidates = [];
+		if (local_info.upstream_gw) push(candidates, `https://${local_info.upstream_gw}`);
+		let tr = run_cmd('traceroute -n -m 3 -w 1 1.1.1.1 2>/dev/null');
+		for (let line in split(tr, '\n')) {
+			let tm = match(line, /^\s*\d+\s+([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)/);
+			if (tm) {
+				let u = `https://${tm[1]}`;
+				if (!(u in candidates)) push(candidates, u);
+			}
+		}
+
+		if (length(candidates) == 0) {
+			push(trace, { trial: `${t}/${max_trials}`, target: 'none', result: 'no upstream hops' });
+			continue;
+		}
+
+		for (let u in candidates) {
+			if (probe_nokia(u)) {
+				push(trace, { trial: `${t}/${max_trials}`, target: u, result: 'matched' });
+				writefile(URL_CACHE, u);
+				return { url: u, used_fallback: false, trials_attempted: t, trace: trace };
+			}
+			push(trace, { trial: `${t}/${max_trials}`, target: u, result: 'unreachable' });
+		}
+	}
+
+	let fb = normalize_url(cfg.fallback_url || cfg.url);
+	if (fb) {
+		if (probe_nokia(fb)) {
+			push(trace, { trial: 'fallback', target: fb, result: 'matched' });
+			writefile(URL_CACHE, fb);
+			return { url: fb, used_fallback: true, trials_attempted: max_trials, trace: trace };
+		}
+		push(trace, { trial: 'fallback', target: fb, result: 'unreachable' });
+	}
+
+	unlink(URL_CACHE);
+	return { url: '', used_fallback: false, trials_attempted: max_trials, trace: trace };
+}
+
+function nokia_login(base, user, pass, jar) {
+	unlink(jar);
+	let n_raw = run_cmd(`curl -sk --max-time 4 -c "${jar}" "${base}/login_web_app.cgi?nonce"`);
+	let n_obj;
+	try { n_obj = json(n_raw); } catch(e) { return { error: 'Failed to reach ODU nonce endpoint' }; }
+	if (!n_obj || !n_obj.nonce) return { error: 'Invalid ODU nonce response' };
+
+	let nonce = n_obj.nonce;
+	let rkey = n_obj.randomKey || '';
+	let iter = int(n_obj.iterations || 1);
+	let userhash = sha256_url(user, nonce);
+	let nonce_esc = b64url_esc(nonce);
+
+	let s_raw = run_cmd(`curl -sk --max-time 4 -b "${jar}" -c "${jar}" -H "Referer: ${base}/web_whw/" -d "userhash=${userhash}&nonce=${nonce_esc}" "${base}/login_web_app.cgi?salt"`);
+	let s_obj;
+	try { s_obj = json(s_raw); } catch(e) { return { error: 'Failed to get ODU salt' }; }
+	let alati = s_obj?.alati || '';
+
+	let j = (iter >= 1) ? lc(sha256(`${alati}${pass}`)) : `${alati}${pass}`;
+	let z = sha256_b64(`${user}:${j}`);
+	let resp = sha256_url(z, nonce);
+	let rkeyhash = sha256_url(rkey, nonce);
+
+	let rand1 = b64url_esc(b64enc(substr(hexdec(sha256(`${nonce}1`)), 0, 16)));
+	let rand2 = b64url_esc(b64enc(substr(hexdec(sha256(`${nonce}2`)), 0, 16)));
+	let body = `userhash=${userhash}&RandomKeyhash=${rkeyhash}&response=${resp}&nonce=${nonce_esc}&enckey=${rand1}&enciv=${rand2}`;
+
+	let l_raw = run_cmd(`curl -sk --max-time 4 -b "${jar}" -c "${jar}" -H "Referer: ${base}/web_whw/" -d "${body}" "${base}/login_web_app.cgi"`);
+	let l_obj;
+	try { l_obj = json(l_raw); } catch(e) { return { error: 'ODU login parse error' }; }
+	if (!l_obj || l_obj.result != 0)
+		return { error: `ODU login failed (result=${l_obj?.result}, count=${l_obj?.failurecount})` };
+
+	return { ok: true, sid: l_obj.sid, token: l_obj.token };
+}
+
+function nokia_get(base, jar, tok, ep) {
+	let res = run_cmd(`curl -sk --max-time 4 -b "${jar}" -H "Origin: ${base}" -H "Referer: ${base}/web_whw/" "${base}/${ep}"`);
+	if (!res || index(res, '"reason":403') >= 0) {
+		res = run_cmd(`curl -sk --max-time 4 -b "${jar}" -H "Origin: ${base}" -H "Referer: ${base}/web_whw/" -H "Content-Type: application/json" -d '{"csrf_token":"${tok}"}' "${base}/${ep}"`);
+	}
+	try { return json(res); } catch(e) { return null; }
+}
+
+function nokia_ubus(base, jar, tok, fn) {
+	let body = sprintf('{"version":1,"csrf_token":"%s","id":1,"interface":"Nokia.GenericService","service":"OAM","function":"%s","paralist":[]}', tok, fn);
+	let res = run_cmd(`curl -sk --max-time 4 -b "${jar}" -H "Origin: ${base}" -H "Referer: ${base}/web_whw/" -H "Content-Type: application/json" -d '${body}' "${base}/service_function_web_app.cgi"`);
+	try { return json(res); } catch(e) { return null; }
+}
+
+function nokia_logout(base, jar) {
+	run_cmd(`curl -sk --max-time 2 -b "${jar}" -H "Referer: ${base}/web_whw/" "${base}/login_web_app.cgi?out" >/dev/null 2>&1`);
+	unlink(jar);
+}
+
+const methods = {
+	status: {
+		call: function(args) {
+			let force = !!(args && args.force);
+			let cached_only = !!(args && args.cached_only);
+			let now = time();
+			let cfg = get_cfg();
+
+			if (cached_only) {
+				let c = read_json_file(STATUS_CACHE);
+				if (c) {
+					c.from_cache = true;
+					c.cache_age = now - (c.cached_at || now);
+					return c;
+				}
+				return { cache_miss: true };
+			}
+
+			if (!force) {
+				let c = read_json_file(STATUS_CACHE);
+				let ttl = cfg.poll_interval > 5 ? cfg.poll_interval : 5;
+				if (c && c.odu_detected && !c.error && (now - (c.cached_at || 0)) < ttl) {
+					c.from_cache = true;
+					c.cache_age = now - (c.cached_at || now);
+					return c;
+				}
+			}
+
+			let conn = connect();
+			let local_info = get_local_info(conn);
+			let det = detect_odu_url(cfg, local_info, force);
+			let odu_url = det.url;
+
+			if (!odu_url) {
+				let has_fb = length(cfg.fallback_url || cfg.url) > 0;
+				return {
+					odu_detected: false,
+					odu_type: 'none',
+					odu_url: '',
+					used_fallback: false,
+					trials_attempted: det.trials_attempted,
+					probe_trace: det.trace,
+					local: local_info,
+					message: cfg.mode == 'manual'
+						? 'Configured Manual ODU URL is unreachable.'
+						: (has_fb
+							? 'ODU unreachable after 3 auto-detect trials and fallback ODU probe.'
+							: 'No Cellular ODU detected after 3 auto-detect trials (GPON/EPON/Router upstream or fallback not configured).')
+				};
+			}
+
+			let user = det.used_fallback ? (cfg.fallback_username || cfg.username) : cfg.username;
+			let pass = det.used_fallback ? (cfg.fallback_password || cfg.password) : cfg.password;
+
+			if (!pass) {
+				return {
+					odu_detected: true,
+					odu_type: 'nokia_fwa',
+					odu_url: odu_url,
+					used_fallback: det.used_fallback,
+					trials_attempted: det.trials_attempted,
+					probe_trace: det.trace,
+					local: local_info,
+					error: 'ODU password not configured in Settings.'
+				};
+			}
+
+			let jar = `/tmp/.odu_jar_${time()}`;
+			let auth = nokia_login(odu_url, user, pass, jar);
+			if (!auth.ok) {
+				unlink(jar);
+				return {
+					odu_detected: true,
+					odu_type: 'nokia_fwa',
+					odu_url: odu_url,
+					used_fallback: det.used_fallback,
+					trials_attempted: det.trials_attempted,
+					probe_trace: det.trace,
+					local: local_info,
+					error: auth.error
+				};
+			}
+
+			let sc = !force ? read_json_file(STATIC_CACHE) : null;
+			let use_static = sc && sc.odu_url == odu_url && (now - (sc.cached_at || 0)) < 600;
+			let main_info, odu_features, carrier_info;
+
+			if (use_static) {
+				main_info = sc.main;
+				odu_features = sc.odu_features;
+				carrier_info = sc.carrier;
+			} else {
+				let caps = nokia_get(odu_url, jar, auth.token, 'capabilities_status_web_app.cgi');
+				let carrier = nokia_ubus(odu_url, jar, auth.token, 'GetCellularNetworkIdentification');
+				main_info = nokia_get(odu_url, jar, auth.token, 'main_web_app.cgi');
+				odu_features = {
+					sms_enabled: caps?.messages?.visibility == 1,
+					voice_enabled: caps?.voice?.visibility == 1
+				};
+				carrier_info = carrier?.FunctionResult || null;
+				write_json_file(STATIC_CACHE, {
+					odu_url: odu_url,
+					cached_at: now,
+					main: main_info,
+					odu_features: odu_features,
+					carrier: carrier_info
+				});
+			}
+
+			let ca_state = nokia_ubus(odu_url, jar, auth.token, 'GetCAState');
+
+			let data = {
+				odu_detected: true,
+				odu_type: 'nokia_fwa',
+				odu_url: odu_url,
+				used_fallback: det.used_fallback,
+				trials_attempted: det.trials_attempted,
+				probe_trace: det.trace,
+				from_cache: false,
+				cached_at: now,
+				local: local_info,
+				carrier: carrier_info,
+				ca_state: ca_state?.FunctionResult || null,
+				odu_features: odu_features,
+				main: main_info,
+				device: nokia_get(odu_url, jar, auth.token, 'device_status_web_app.cgi?getroot'),
+				sim: nokia_get(odu_url, jar, auth.token, 'fastmile_statistics_status_web_app.cgi'),
+				cellular: nokia_get(odu_url, jar, auth.token, 'status_get_web_app.cgi'),
+				wan: nokia_get(odu_url, jar, auth.token, 'show_wan_status_web_app.cgi?ipv4'),
+				stats: nokia_get(odu_url, jar, auth.token, 'statistics_status_web_app.cgi'),
+				dashboard: nokia_get(odu_url, jar, auth.token, 'dashboard_status_web_app.cgi')
+			};
+
+			nokia_logout(odu_url, jar);
+			write_json_file(STATUS_CACHE, data);
+			return data;
+		}
+	},
+	reboot: {
+		call: function() {
+			let conn = connect();
+			let cfg = get_cfg();
+			let local_info = get_local_info(conn);
+			let det = detect_odu_url(cfg, local_info);
+			let odu_url = det.url;
+			if (!odu_url) return { ok: false, error: 'No ODU detected' };
+			let user = det.used_fallback ? (cfg.fallback_username || cfg.username) : cfg.username;
+			let pass = det.used_fallback ? (cfg.fallback_password || cfg.password) : cfg.password;
+			if (!pass) return { ok: false, error: 'ODU password not set' };
+
+			let jar = `/tmp/.odu_rbt_${time()}`;
+			let auth = nokia_login(odu_url, user, pass, jar);
+			if (!auth.ok) {
+				unlink(jar);
+				return { ok: false, error: auth.error };
+			}
+			let res = run_cmd(`curl -sk --max-time 4 -b "${jar}" -H "Origin: ${odu_url}" -H "Referer: ${odu_url}/web_whw/" -H "Content-Type: application/json" -d '{"csrf_token":"${auth.token}"}' "${odu_url}/reboot_web_app.cgi"`);
+			unlink(jar);
+			return { ok: true, response: res };
+		}
+	}
+};
+
+if (ARGV[0] == 'list') {
+	print(sprintf('%J\n', { status: { force: true, cached_only: true }, reboot: {} }));
+	exit(0);
+}
+if (ARGV[0] == 'call' && methods[ARGV[1]]) {
+	let stdin_raw = '';
+	try {
+		stdin_raw = stdin.read('all');
+	} catch(e) {}
+	let args = {};
+	if (stdin_raw) {
+		try { args = json(stdin_raw) || {}; } catch(e) {}
+	}
+	print(sprintf('%J\n', methods[ARGV[1]].call(args)));
+	exit(0);
+}
+print('{"error":"unknown method"}\n');

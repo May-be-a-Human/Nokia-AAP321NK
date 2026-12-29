@@ -1,0 +1,45 @@
+{
+	"admin/cellular_status": {
+		"title": "Cellular Status",
+		"order": 25,
+		"action": {
+			"type": "firstchild"
+		},
+		"depends": {
+			"acl": [ "luci-app-odu" ]
+		}
+	},
+	"admin/cellular_status/overview": {
+		"title": "ODU Overview",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "cellular/odu"
+		},
+		"depends": {
+			"acl": [ "luci-app-odu" ]
+		}
+	},
+	"admin/cellular_status/ont": {
+		"title": "GPON/ONT",
+		"order": 15,
+		"action": {
+			"type": "view",
+			"path": "cellular/ont"
+		},
+		"depends": {
+			"acl": [ "luci-app-odu" ]
+		}
+	},
+	"admin/cellular_status/settings": {
+		"title": "Settings",
+		"order": 30,
+		"action": {
+			"type": "view",
+			"path": "cellular/settings"
+		},
+		"depends": {
+			"acl": [ "luci-app-odu" ]
+		}
+	}
+}

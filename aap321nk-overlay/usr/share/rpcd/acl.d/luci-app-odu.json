@@ -1,0 +1,19 @@
+{
+	"luci-app-odu": {
+		"description": "Grant access to Cellular Status ODU/ONT monitor and settings",
+		"read": {
+			"ubus": {
+				"luci.odu": [ "status" ],
+				"luci.ont": [ "status" ]
+			},
+			"uci": [ "odu" ]
+		},
+		"write": {
+			"ubus": {
+				"luci.odu": [ "reboot" ],
+				"luci.ont": [ "reboot" ]
+			},
+			"uci": [ "odu" ]
+		}
+	}
+}

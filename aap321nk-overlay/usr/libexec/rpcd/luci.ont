@@ -1,0 +1,534 @@
+#!/usr/bin/env ucode
+'use strict';
+
+import { popen, readfile, writefile, unlink, stdin } from 'fs';
+import { connect } from 'ubus';
+import * as uci from 'uci';
+
+const URL_CACHE = '/tmp/.ont_url_cache';
+const STATUS_CACHE = '/tmp/.ont_status_cache.json';
+
+function read_json_file(path) {
+	let raw = readfile(path);
+	if (!raw) return null;
+	try { return json(raw); } catch(e) { return null; }
+}
+
+function write_json_file(path, obj) {
+	writefile(path, sprintf('%J', obj));
+}
+
+function run_cmd(cmd) {
+	let p = popen(cmd, 'r');
+	if (!p) return '';
+	let out = p.read('all');
+	p.close();
+	return out || '';
+}
+
+function normalize_url(u) {
+	if (!u) return '';
+	u = replace(trim(u), /\/+$/, '');
+	if (!match(u, /^https?:\/\//))
+		u = `http://${u}`;
+	return u;
+}
+
+function get_cfg() {
+	let ctx = uci.cursor();
+	ctx.load('odu');
+	return {
+		mode: ctx.get('odu', 'ont', 'mode') || 'auto',
+		ont_type: ctx.get('odu', 'ont', 'ont_type') || 'auto',
+		url: ctx.get('odu', 'ont', 'url') || '',
+		username: ctx.get('odu', 'ont', 'username') || 'admin',
+		password: ctx.get('odu', 'ont', 'password') || '',
+		poll_interval: int(ctx.get('odu', 'ont', 'poll_interval') || 10),
+		fallback_url: ctx.get('odu', 'ont', 'fallback_url') || '',
+		fallback_username: ctx.get('odu', 'ont', 'fallback_username') || '',
+		fallback_password: ctx.get('odu', 'ont', 'fallback_password') || ''
+	};
+}
+
+function get_local_info(conn) {
+	let route_out = run_cmd('ip route show default');
+	let m = match(route_out, /default via ([0-9.]+) dev (\S+)/);
+	let gw = m ? m[1] : '';
+	let up_dev = m ? m[2] : '';
+
+	let up_ip = '';
+	if (up_dev) {
+		let ip_out = run_cmd(`ip -4 -o addr show dev ${up_dev} 2>/dev/null`);
+		let im = match(ip_out, /inet ([0-9.]+)\//);
+		if (im) up_ip = im[1];
+	}
+
+	let up_proto = 'unknown';
+	let iface_dump = conn?.call('network.interface', 'dump');
+	if (type(iface_dump?.interface) == 'array') {
+		for (let iface in iface_dump.interface) {
+			if (iface.l3_device == up_dev || iface.device == up_dev) {
+				up_proto = `${iface.interface} (${iface.proto})`;
+				break;
+			}
+		}
+	}
+
+	let clients = [];
+	let leases = readfile('/tmp/dhcp.leases') || '';
+	let lease_map = {};
+	for (let line in split(leases, '\n')) {
+		let parts = split(trim(line), /\s+/);
+		if (length(parts) >= 4) {
+			lease_map[parts[2]] = { mac: parts[1], name: parts[3] == '*' ? 'Unknown' : parts[3] };
+		}
+	}
+
+	let br_out = run_cmd('ip -4 -o addr show dev br-lan 2>/dev/null');
+	let bm = match(br_out, /inet ([0-9.]+)\//);
+	let lan_ip = bm ? bm[1] : '';
+
+	let neigh = run_cmd('ip -4 neigh show dev br-lan 2>/dev/null');
+	for (let line in split(neigh, '\n')) {
+		let nm = match(line, /^([0-9.]+)\s+lladdr\s+([0-9a-f:]+)\s+(\S+)/);
+		if (nm && nm[3] != 'FAILED') {
+			let l = lease_map[nm[1]];
+			push(clients, {
+				hostname: l ? l.name : 'Unknown',
+				ip: nm[1],
+				mac: nm[2],
+				host_ip: lan_ip,
+				iface: 'br-lan',
+				source: 'Router LAN'
+			});
+		}
+	}
+
+	return {
+		upstream_dev: up_dev,
+		upstream_ip: up_ip,
+		upstream_gw: gw,
+		upstream_proto: up_proto,
+		router_lan_ip: lan_ip,
+		clients: clients
+	};
+}
+
+function probe_ont(base, prefer_type) {
+	let body = run_cmd(`curl -skL --connect-timeout 1 --max-time 1 "${base}/" 2>/dev/null`);
+	if (!body) return '';
+	if (index(body, 'login_web_app.cgi') >= 0) return '';
+
+	let lc_body = lc(body);
+	if (prefer_type == 'dasan' || prefer_type == 'auto') {
+		if (index(lc_body, 'dasan') >= 0 || index(lc_body, 'h660') >= 0 || index(lc_body, 'h640') >= 0 || index(lc_body, 'h680') >= 0)
+			return 'dasan';
+		if (prefer_type == 'dasan') {
+			let d_chk = run_cmd(`curl -sk --connect-timeout 1 --max-time 1 "${base}/login.html" 2>/dev/null`);
+			if (index(lc(d_chk), 'dasan') >= 0 || index(lc(d_chk), 'password') >= 0)
+				return 'dasan';
+		}
+	}
+	if (prefer_type == 'jiofiber' || prefer_type == 'auto') {
+		if (index(lc_body, 'platform.cgi') >= 0 || index(lc_body, 'jiofiber') >= 0)
+			return 'jiofiber';
+		let p_cgi = run_cmd(`curl -sk --connect-timeout 1 --max-time 1 "${base}/platform.cgi?page=login.html" 2>/dev/null`);
+		if (index(lc(p_cgi), 'users.username') >= 0 || index(lc(p_cgi), 'thispage') >= 0)
+			return 'jiofiber';
+	}
+	if (prefer_type == 'netlink' || prefer_type == 'auto') {
+		if (index(lc_body, 'boaform') >= 0 || index(lc_body, 'netlink') >= 0)
+			return 'netlink';
+		let asp = run_cmd(`curl -sk --connect-timeout 1 --max-time 1 "${base}/admin/login.asp" 2>/dev/null`);
+		if (index(lc(asp), 'boaform') >= 0 || index(lc(asp), 'formlogin') >= 0)
+			return 'netlink';
+	}
+	return '';
+}
+
+function detect_ont_url(cfg, local_info, skip_cache) {
+	let trace = [];
+
+	if (cfg.mode == 'manual') {
+		let u = normalize_url(cfg.url);
+		if (u) {
+			let otype = probe_ont(u, cfg.ont_type);
+			push(trace, { trial: 'manual', target: u, result: otype ? `matched (${otype})` : 'unreachable' });
+			if (otype) return { url: u, ont_type: otype, used_fallback: false, trials_attempted: 1, trace: trace };
+		} else {
+			push(trace, { trial: 'manual', target: 'none', result: 'manual URL not configured' });
+		}
+		return { url: '', ont_type: 'none', used_fallback: false, trials_attempted: 1, trace: trace };
+	}
+
+	if (!skip_cache) {
+		let cached_u = trim(readfile(URL_CACHE) || '');
+		if (cached_u) {
+			let otype = probe_ont(cached_u, cfg.ont_type);
+			if (otype) {
+				push(trace, { trial: 'cache', target: cached_u, result: `matched (${otype})` });
+				return { url: cached_u, ont_type: otype, used_fallback: false, trials_attempted: 0, trace: trace };
+			}
+		}
+	}
+
+	let hops = [];
+	if (local_info.upstream_gw) push(hops, local_info.upstream_gw);
+	let tr = run_cmd('traceroute -n -m 2 -w 1 1.1.1.1 2>/dev/null');
+	for (let line in split(tr, '\n')) {
+		let tm = match(line, /^\s*\d+\s+([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)/);
+		if (tm && !(tm[1] in hops)) push(hops, tm[1]);
+	}
+
+	let max_trials = 3;
+	for (let t = 1; t <= max_trials; t++) {
+		if (length(hops) == 0) {
+			push(trace, { trial: `${t}/${max_trials}`, target: 'none', result: 'no upstream hops' });
+			continue;
+		}
+
+		for (let ip in hops) {
+			for (let scheme in ['http', 'https']) {
+				let u = `${scheme}://${ip}`;
+				let otype = probe_ont(u, cfg.ont_type);
+				if (otype) {
+					push(trace, { trial: `${t}/${max_trials}`, target: u, result: `matched (${otype})` });
+					writefile(URL_CACHE, u);
+					return { url: u, ont_type: otype, used_fallback: false, trials_attempted: t, trace: trace };
+				}
+				push(trace, { trial: `${t}/${max_trials}`, target: u, result: 'unreachable' });
+			}
+		}
+	}
+
+	let fb = normalize_url(cfg.fallback_url || cfg.url);
+	if (fb) {
+		let otype = probe_ont(fb, cfg.ont_type);
+		if (otype) {
+			push(trace, { trial: 'fallback', target: fb, result: `matched (${otype})` });
+			writefile(URL_CACHE, fb);
+			return { url: fb, ont_type: otype, used_fallback: true, trials_attempted: max_trials, trace: trace };
+		}
+		push(trace, { trial: 'fallback', target: fb, result: 'unreachable' });
+	}
+
+	unlink(URL_CACHE);
+	return { url: '', ont_type: 'none', used_fallback: false, trials_attempted: max_trials, trace: trace };
+}
+
+function strip_tags(s) {
+	return trim(replace(s || '', /<[^>]+>/g, ' '));
+}
+
+function extract_metric(html, patterns) {
+	for (let p in patterns) {
+		let m = match(html, p);
+		if (m && m[1]) return strip_tags(m[1]);
+	}
+	return '';
+}
+
+function fetch_netlink(base, user, pass) {
+	let jar = `/tmp/.ont_jar_${time()}`;
+	unlink(jar);
+	run_cmd(`curl -sk --max-time 4 -c "${jar}" "${base}/admin/login.asp" >/dev/null 2>&1`);
+	let login_res = run_cmd(`curl -skL --max-time 4 -b "${jar}" -c "${jar}" -d "username=${user}&psd=${pass}&save=Login" "${base}/boaform/admin/formLogin" 2>/dev/null`);
+	if (index(lc(login_res), 'invalid') >= 0 || index(lc(login_res), 'incorrect') >= 0) {
+		unlink(jar);
+		return { error: 'NetLink ONT login failed (invalid credentials).' };
+	}
+
+	let pon_html = run_cmd(`curl -sk --max-time 4 -b "${jar}" "${base}/status_pon.asp" 2>/dev/null`);
+	if (!pon_html || index(pon_html, '404') >= 0)
+		pon_html = run_cmd(`curl -sk --max-time 4 -b "${jar}" "${base}/pon_info.asp" 2>/dev/null`);
+	let dev_html = run_cmd(`curl -sk --max-time 4 -b "${jar}" "${base}/status_device_basic_info.asp" 2>/dev/null`);
+	let wan_html = run_cmd(`curl -sk --max-time 4 -b "${jar}" "${base}/status_wan_info.asp" 2>/dev/null`);
+	run_cmd(`curl -sk --max-time 2 -b "${jar}" "${base}/boaform/admin/formLogout" >/dev/null 2>&1`);
+	unlink(jar);
+
+	let rx_p = extract_metric(pon_html, [/(?:Rx|Receive)[^<]*Power[^<]*<\/td>\s*<td[^>]*>([^<]+)/i, /Rx\s*Power\s*[:=]\s*([-0-9.]+\s*dBm)/i]);
+	let tx_p = extract_metric(pon_html, [/(?:Tx|Transmit)[^<]*Power[^<]*<\/td>\s*<td[^>]*>([^<]+)/i, /Tx\s*Power\s*[:=]\s*([-0-9.]+\s*dBm)/i]);
+	let temp = extract_metric(pon_html, [/Temperature[^<]*<\/td>\s*<td[^>]*>([^<]+)/i]);
+	let volt = extract_metric(pon_html, [/Voltage[^<]*<\/td>\s*<td[^>]*>([^<]+)/i]);
+	let bias = extract_metric(pon_html, [/Bias[^<]*Current[^<]*<\/td>\s*<td[^>]*>([^<]+)/i]);
+	let state = extract_metric(pon_html, [/(?:PON|LOID|ONU)\s*State[^<]*<\/td>\s*<td[^>]*>([^<]+)/i]);
+	let model = extract_metric(dev_html, [/(?:Device\s*Model|Model\s*Name)[^<]*<\/td>\s*<td[^>]*>([^<]+)/i]);
+	let fw = extract_metric(dev_html, [/(?:Firmware|Software)\s*Version[^<]*<\/td>\s*<td[^>]*>([^<]+)/i]);
+	let uptime = extract_metric(dev_html, [/Uptime[^<]*<\/td>\s*<td[^>]*>([^<]+)/i]);
+	let wan_ip = extract_metric(wan_html, [/([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)/]);
+
+	return {
+		vendor: 'NetLink',
+		model: model || 'NetLink GPON/EPON ONT',
+		firmware: fw || '-',
+		uptime: uptime || '-',
+		pon: {
+			state: state || (rx_p ? 'Connected' : '-'),
+			rx_power: rx_p || '-',
+			tx_power: tx_p || '-',
+			olt_rx: '-',
+			temperature: temp || '-',
+			voltage: volt || '-',
+			bias_current: bias || '-'
+		},
+		wan: {
+			ip: wan_ip || '-',
+			status: wan_ip ? 'Connected' : '-'
+		}
+	};
+}
+
+function fetch_jiofiber(base, user, pass) {
+	let jar = `/tmp/.ont_jar_${time()}`;
+	unlink(jar);
+	run_cmd(`curl -sk --max-time 4 -c "${jar}" "${base}/platform.cgi?page=login.html" >/dev/null 2>&1`);
+	let login_res = run_cmd(`curl -skL --max-time 4 -b "${jar}" -c "${jar}" -d "thispage=login.html&users.username=${user}&users.password=${pass}&button.login.users=Login" "${base}/platform.cgi" 2>/dev/null`);
+	if (index(lc(login_res), 'invalid username') >= 0 || index(lc(login_res), 'authentication failed') >= 0) {
+		unlink(jar);
+		return { error: 'JioFiber ONT login failed (invalid credentials).' };
+	}
+
+	let pon_html = run_cmd(`curl -sk --max-time 4 -b "${jar}" "${base}/platform.cgi?page=ponStatus.html" 2>/dev/null`);
+	if (!pon_html || index(lc(pon_html), 'rx') < 0)
+		pon_html = run_cmd(`curl -sk --max-time 4 -b "${jar}" "${base}/platform.cgi?page=opticalInfo.html" 2>/dev/null`);
+	let sys_html = run_cmd(`curl -sk --max-time 4 -b "${jar}" "${base}/platform.cgi?page=systemInfo.html" 2>/dev/null`);
+	let wan_html = run_cmd(`curl -sk --max-time 4 -b "${jar}" "${base}/platform.cgi?page=wanStatus.html" 2>/dev/null`);
+	run_cmd(`curl -sk --max-time 2 -b "${jar}" "${base}/platform.cgi?page=logout.html" >/dev/null 2>&1`);
+	unlink(jar);
+
+	let rx_p = extract_metric(pon_html, [/(?:Rx|Optical\s*Rx)[^<]*Power[^<]*<\/td>\s*<td[^>]*>([^<]+)/i, /([-0-9.]+\s*dBm)/i]);
+	let tx_p = extract_metric(pon_html, [/(?:Tx|Optical\s*Tx)[^<]*Power[^<]*<\/td>\s*<td[^>]*>([^<]+)/i]);
+	let temp = extract_metric(pon_html, [/Temperature[^<]*<\/td>\s*<td[^>]*>([^<]+)/i]);
+	let volt = extract_metric(pon_html, [/Voltage[^<]*<\/td>\s*<td[^>]*>([^<]+)/i]);
+	let bias = extract_metric(pon_html, [/Bias[^<]*Current[^<]*<\/td>\s*<td[^>]*>([^<]+)/i]);
+	let state = extract_metric(pon_html, [/(?:PON|Link)\s*Status[^<]*<\/td>\s*<td[^>]*>([^<]+)/i]);
+	let model = extract_metric(sys_html, [/(?:Model|Product)[^<]*<\/td>\s*<td[^>]*>([^<]+)/i]);
+	let fw = extract_metric(sys_html, [/(?:Firmware|Software)[^<]*<\/td>\s*<td[^>]*>([^<]+)/i]);
+	let uptime = extract_metric(sys_html, [/Uptime[^<]*<\/td>\s*<td[^>]*>([^<]+)/i]);
+	let wan_ip = extract_metric(wan_html, [/([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)/]);
+
+	return {
+		vendor: 'JioFiber',
+		model: model || 'JioFiber GPON ONT',
+		firmware: fw || '-',
+		uptime: uptime || '-',
+		pon: {
+			state: state || (rx_p ? 'Connected' : '-'),
+			rx_power: rx_p || '-',
+			tx_power: tx_p || '-',
+			olt_rx: '-',
+			temperature: temp || '-',
+			voltage: volt || '-',
+			bias_current: bias || '-'
+		},
+		wan: {
+			ip: wan_ip || '-',
+			status: wan_ip ? 'Connected' : '-'
+		}
+	};
+}
+
+function fetch_dasan(base, user, pass) {
+	let jar = `/tmp/.ont_jar_${time()}`;
+	unlink(jar);
+	run_cmd(`curl -sk --max-time 4 -c "${jar}" "${base}/" >/dev/null 2>&1`);
+	let login_res = run_cmd(`curl -skL --max-time 4 -b "${jar}" -c "${jar}" -d "username=${user}&password=${pass}&psd=${pass}&save=Login" "${base}/boaform/admin/formLogin" 2>/dev/null`);
+	if (!login_res || index(lc(login_res), '404') >= 0)
+		login_res = run_cmd(`curl -skL --max-time 4 -b "${jar}" -c "${jar}" -d "username=${user}&password=${pass}" "${base}/goform/formLogin" 2>/dev/null`);
+	if (index(lc(login_res), 'invalid') >= 0 || index(lc(login_res), 'incorrect') >= 0) {
+		unlink(jar);
+		return { error: 'DASAN ONT login failed (invalid credentials).' };
+	}
+
+	let pon_html = run_cmd(`curl -sk --max-time 4 -b "${jar}" "${base}/status_pon.asp" 2>/dev/null`);
+	if (!pon_html || index(pon_html, '404') >= 0)
+		pon_html = run_cmd(`curl -sk --max-time 4 -b "${jar}" "${base}/pon_status.asp" 2>/dev/null`);
+	if (!pon_html || index(pon_html, '404') >= 0)
+		pon_html = run_cmd(`curl -sk --max-time 4 -b "${jar}" "${base}/gpon_info.asp" 2>/dev/null`);
+	let dev_html = run_cmd(`curl -sk --max-time 4 -b "${jar}" "${base}/status_device_basic_info.asp" 2>/dev/null`);
+	let wan_html = run_cmd(`curl -sk --max-time 4 -b "${jar}" "${base}/status_wan_info.asp" 2>/dev/null`);
+	run_cmd(`curl -sk --max-time 2 -b "${jar}" "${base}/boaform/admin/formLogout" >/dev/null 2>&1`);
+	unlink(jar);
+
+	let rx_p = extract_metric(pon_html, [/(?:Rx|Receive)[^<]*Power[^<]*<\/td>\s*<td[^>]*>([^<]+)/i, /Rx\s*Power\s*[:=]\s*([-0-9.]+\s*dBm)/i]);
+	let tx_p = extract_metric(pon_html, [/(?:Tx|Transmit)[^<]*Power[^<]*<\/td>\s*<td[^>]*>([^<]+)/i, /Tx\s*Power\s*[:=]\s*([-0-9.]+\s*dBm)/i]);
+	let olt_rx = extract_metric(pon_html, [/OLT\s*Rx[^<]*<\/td>\s*<td[^>]*>([^<]+)/i]);
+	let temp = extract_metric(pon_html, [/Temperature[^<]*<\/td>\s*<td[^>]*>([^<]+)/i]);
+	let volt = extract_metric(pon_html, [/Voltage[^<]*<\/td>\s*<td[^>]*>([^<]+)/i]);
+	let bias = extract_metric(pon_html, [/Bias[^<]*Current[^<]*<\/td>\s*<td[^>]*>([^<]+)/i]);
+	let state = extract_metric(pon_html, [/(?:PON|LOID|ONU|OMCI)\s*State[^<]*<\/td>\s*<td[^>]*>([^<]+)/i]);
+	let model = extract_metric(dev_html, [/(?:Device\s*Model|Model\s*Name)[^<]*<\/td>\s*<td[^>]*>([^<]+)/i]);
+	let fw = extract_metric(dev_html, [/(?:Firmware|Software)\s*Version[^<]*<\/td>\s*<td[^>]*>([^<]+)/i]);
+	let uptime = extract_metric(dev_html, [/Uptime[^<]*<\/td>\s*<td[^>]*>([^<]+)/i]);
+	let wan_ip = extract_metric(wan_html, [/([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)/]);
+
+	return {
+		vendor: 'DASAN',
+		model: model || 'DASAN GPON ONT',
+		firmware: fw || '-',
+		uptime: uptime || '-',
+		pon: {
+			state: state || (rx_p ? 'Connected' : '-'),
+			rx_power: rx_p || '-',
+			tx_power: tx_p || '-',
+			olt_rx: olt_rx || '-',
+			temperature: temp || '-',
+			voltage: volt || '-',
+			bias_current: bias || '-'
+		},
+		wan: {
+			ip: wan_ip || '-',
+			status: wan_ip ? 'Connected' : '-'
+		}
+	};
+}
+
+const methods = {
+	status: {
+		call: function(args) {
+			let force = !!(args && args.force);
+			let cached_only = !!(args && args.cached_only);
+			let now = time();
+			let cfg = get_cfg();
+
+			if (cached_only) {
+				let c = read_json_file(STATUS_CACHE);
+				if (c) {
+					c.from_cache = true;
+					c.cache_age = now - (c.cached_at || now);
+					return c;
+				}
+				return { cache_miss: true };
+			}
+
+			if (!force) {
+				let c = read_json_file(STATUS_CACHE);
+				let ttl = cfg.poll_interval > 5 ? cfg.poll_interval : 5;
+				if (c && c.ont_detected && !c.error && (now - (c.cached_at || 0)) < ttl) {
+					c.from_cache = true;
+					c.cache_age = now - (c.cached_at || now);
+					return c;
+				}
+			}
+
+			let conn = connect();
+			let local_info = get_local_info(conn);
+			let det = detect_ont_url(cfg, local_info, force);
+			let ont_url = det.url;
+
+			if (!ont_url) {
+				let has_fb = length(cfg.fallback_url || cfg.url) > 0;
+				return {
+					ont_detected: false,
+					ont_type: 'none',
+					ont_url: '',
+					used_fallback: false,
+					trials_attempted: det.trials_attempted,
+					probe_trace: det.trace,
+					local: local_info,
+					message: cfg.mode == 'manual'
+						? 'Configured Manual ONT URL is unreachable.'
+						: (has_fb
+							? 'No GPON/ONT detected after 3 auto-detect trials and fallback ONT probe.'
+							: 'No GPON/ONT detected after 3 auto-detect trials (upstream may be Cellular ODU or fallback not configured).')
+				};
+			}
+
+			let user = det.used_fallback ? (cfg.fallback_username || cfg.username) : cfg.username;
+			let pass = det.used_fallback ? (cfg.fallback_password || cfg.password) : cfg.password;
+
+			if (!pass) {
+				return {
+					ont_detected: true,
+					ont_type: det.ont_type,
+					ont_url: ont_url,
+					used_fallback: det.used_fallback,
+					trials_attempted: det.trials_attempted,
+					probe_trace: det.trace,
+					local: local_info,
+					error: 'ONT password not configured in Settings.'
+				};
+			}
+
+			let parsed = (det.ont_type == 'jiofiber')
+				? fetch_jiofiber(ont_url, user, pass)
+				: (det.ont_type == 'dasan'
+					? fetch_dasan(ont_url, user, pass)
+					: fetch_netlink(ont_url, user, pass));
+
+			if (parsed.error) {
+				return {
+					ont_detected: true,
+					ont_type: det.ont_type,
+					ont_url: ont_url,
+					used_fallback: det.used_fallback,
+					trials_attempted: det.trials_attempted,
+					probe_trace: det.trace,
+					local: local_info,
+					error: parsed.error
+				};
+			}
+
+			let data = {
+				ont_detected: true,
+				ont_type: det.ont_type,
+				ont_url: ont_url,
+				used_fallback: det.used_fallback,
+				trials_attempted: det.trials_attempted,
+				probe_trace: det.trace,
+				from_cache: false,
+				cached_at: now,
+				local: local_info,
+				ont: parsed
+			};
+
+			write_json_file(STATUS_CACHE, data);
+			return data;
+		}
+	},
+	reboot: {
+		call: function() {
+			let conn = connect();
+			let cfg = get_cfg();
+			let local_info = get_local_info(conn);
+			let det = detect_ont_url(cfg, local_info, false);
+			if (!det.url) return { ok: false, error: 'No GPON/ONT detected' };
+			let user = det.used_fallback ? (cfg.fallback_username || cfg.username) : cfg.username;
+			let pass = det.used_fallback ? (cfg.fallback_password || cfg.password) : cfg.password;
+			if (!pass) return { ok: false, error: 'ONT password not set' };
+
+			let jar = `/tmp/.ont_rbt_${time()}`;
+			if (det.ont_type == 'jiofiber') {
+				run_cmd(`curl -sk --max-time 4 -c "${jar}" "${det.url}/platform.cgi?page=login.html" >/dev/null 2>&1`);
+				run_cmd(`curl -skL --max-time 4 -b "${jar}" -c "${jar}" -d "thispage=login.html&users.username=${user}&users.password=${pass}&button.login.users=Login" "${det.url}/platform.cgi" >/dev/null 2>&1`);
+				run_cmd(`curl -sk --max-time 4 -b "${jar}" -d "thispage=reboot.html&button.reboot.system=Reboot" "${det.url}/platform.cgi" >/dev/null 2>&1`);
+			} else if (det.ont_type == 'dasan') {
+				run_cmd(`curl -sk --max-time 4 -c "${jar}" "${det.url}/" >/dev/null 2>&1`);
+				run_cmd(`curl -skL --max-time 4 -b "${jar}" -c "${jar}" -d "username=${user}&password=${pass}&psd=${pass}&save=Login" "${det.url}/boaform/admin/formLogin" >/dev/null 2>&1`);
+				run_cmd(`curl -sk --max-time 4 -b "${jar}" -d "commit=Reboot" "${det.url}/boaform/admin/formReboot" >/dev/null 2>&1`);
+			} else {
+				run_cmd(`curl -sk --max-time 4 -c "${jar}" "${det.url}/admin/login.asp" >/dev/null 2>&1`);
+				run_cmd(`curl -skL --max-time 4 -b "${jar}" -c "${jar}" -d "username=${user}&psd=${pass}&save=Login" "${det.url}/boaform/admin/formLogin" >/dev/null 2>&1`);
+				run_cmd(`curl -sk --max-time 4 -b "${jar}" -d "commit=Reboot" "${det.url}/boaform/admin/formReboot" >/dev/null 2>&1`);
+			}
+			unlink(jar);
+			return { ok: true };
+		}
+	}
+};
+
+if (ARGV[0] == 'list') {
+	print(sprintf('%J\n', { status: { force: true, cached_only: true }, reboot: {} }));
+	exit(0);
+}
+if (ARGV[0] == 'call' && methods[ARGV[1]]) {
+	let stdin_raw = '';
+	try { stdin_raw = stdin.read('all'); } catch(e) {}
+	let args = {};
+	if (stdin_raw) {
+		try { args = json(stdin_raw) || {}; } catch(e) {}
+	}
+	print(sprintf('%J\n', methods[ARGV[1]].call(args)));
+	exit(0);
+}
+print('{"error":"unknown method"}\n');
