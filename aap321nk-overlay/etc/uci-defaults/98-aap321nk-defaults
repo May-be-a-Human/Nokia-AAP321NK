@@ -14,10 +14,13 @@ commit system
 EOF
 
 # Wireless: enable both 2.4GHz (HE20, txpower 25) and 5GHz (HE80, txpower 30),
-# region IN, open SSID 'Nokia-Beacon', and 802.11k/v for usteer band steering
+# open SSID 'Nokia-Beacon', and 802.11k/v for usteer band steering.
+# Country CA is a regulatory workaround for phy0 firmware omitting 2.4GHz
+# rules for IN; AU/NZ clamped 5GHz to 23 dBm, while CA keeps 2.4GHz
+# channels 1-13 and 5GHz ch149 at 30 dBm.
 uci -q batch <<'EOF'
 set wireless.radio0.disabled='0'
-set wireless.radio0.country='IN'
+set wireless.radio0.country='CA'
 set wireless.radio0.htmode='HE20'
 set wireless.radio0.txpower='25'
 
@@ -28,7 +31,7 @@ set wireless.default_radio0.ieee80211k='1'
 set wireless.default_radio0.bss_transition='1'
 
 set wireless.radio1.disabled='0'
-set wireless.radio1.country='IN'
+set wireless.radio1.country='CA'
 set wireless.radio1.htmode='HE80'
 set wireless.radio1.txpower='30'
 
@@ -60,6 +63,14 @@ commit dhcp
 
 set firewall.@zone[1].masq6='1'
 commit firewall
+
+set luci.themes.NoCI='/luci-static/nokialumia'
+set luci.main.mediaurlbase='/luci-static/nokialumia'
+commit luci
+
+set uhttpd.main.max_requests='50'
+set uhttpd.main.http_keepalive='30'
+commit uhttpd
 EOF
 
 exit 0

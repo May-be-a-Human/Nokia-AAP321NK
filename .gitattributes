@@ -5,6 +5,7 @@
 
 # Ensure Unix LF line endings for AAP321NK overlay scripts and configs
 aap321nk-overlay/** text eol=lf
+*.png binary
 aap321nk.config text eol=lf
 aap321nk.feeds.conf text eol=lf
 .github/workflows/*.yml text eol=lf

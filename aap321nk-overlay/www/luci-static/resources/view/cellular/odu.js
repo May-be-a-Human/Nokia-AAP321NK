@@ -205,18 +205,40 @@ function renderData(container, d) {
 			])
 		]));
 
-		var rx = Number(cstats.BytesReceived || 0);
-		var tx = Number(cstats.BytesSent || 0);
+		var du = d.data_usage || {};
+		var monthRx = Number(du.MonthBytesReceived);
+		var monthTx = Number(du.MonthBytesSent);
+		var hasMonth = du.MonthBytesReceived !== undefined && du.MonthBytesReceived !== null &&
+			du.MonthBytesSent !== undefined && du.MonthBytesSent !== null &&
+			isFinite(monthRx) && isFinite(monthTx);
+		var rx = hasMonth ? monthRx : Number(cstats.BytesReceived || 0);
+		var tx = hasMonth ? monthTx : Number(cstats.BytesSent || 0);
+		if (!isFinite(rx)) rx = 0;
+		if (!isFinite(tx)) tx = 0;
+		var monthSince = (du.MonthStartingDate || '').slice(0, 10);
+		var usageLabel = hasMonth
+			? (monthSince ? _('Cellular Data Usage (monthly, since %s)').format(monthSince) : _('Cellular Data Usage (monthly)'))
+			: _('Cellular Data Usage (current session)');
+		var usageRows = [
+			[ usageLabel, _('↓ %s RX  |  ↑ %s TX  |  Total: %s').format(fmtBytes(rx), fmtBytes(tx), fmtBytes(rx + tx)) ]
+		];
+		if (hasMonth) {
+			var srx = Number(du.SessionBytesReceived || 0);
+			var stx = Number(du.SessionBytesSent || 0);
+			if (!isFinite(srx)) srx = 0;
+			if (!isFinite(stx)) stx = 0;
+			usageRows.push([ _('Cellular Data Usage (current session)'), _('↓ %s RX  |  ↑ %s TX  |  Total: %s').format(fmtBytes(srx), fmtBytes(stx), fmtBytes(srx + stx)) ]);
+		}
+		usageRows.push(
+			[ _('WAN Connection'), (wanConn.Name || '-') + ' — ' + (wanConn.ConnectionStatus || '-') + ' (' + (wanConn.ConnectionType || '-') + ')' + (cell.uplink_management && cell.uplink_management.WorkMode ? ' · ' + cell.uplink_management.WorkMode : '') ],
+			[ _('WAN IPv4 / Gateway / DNS'), (wanConn.ExternalIPAddress || '-') + ' / ' + (wanConn.DefaultGateway || '-') + ' / ' + (wanConn.DNSServers || '-') ],
+			[ _('WAN IPv6 / Prefix'), (wanConn.X_CT_COM_IPv6IPAddress || '-') + (wanConn.X_CT_COM_IPv6Prefix ? ' (' + wanConn.X_CT_COM_IPv6Prefix + ')' : '') ],
+			[ _('WAN IPv6 Gateway / DNS'), (wanConn.X_CT_COM_DefaultIPv6Gateway || '-') + ' / ' + (wanConn.X_CT_COM_IPv6DNSServers || '-') ],
+			[ _('WAN Packets / Errors / Drops'), (wanStats.EthernetPacketsReceived || 0) + ' RX / ' + (wanStats.EthernetPacketsSent || 0) + ' TX · Err: ' + ((wanStats.EthernetErrorsReceived || 0) + (wanStats.EthernetErrorsSent || 0)) + ' · Drop: ' + ((wanStats.EthernetDiscardPacketsReceived || 0) + (wanStats.EthernetDiscardPacketsSent || 0)) ]
+		);
 		nodes.push(E('div', { 'class': 'cbi-section' }, [
 			E('h3', {}, _('Data Usage & ODU WAN Status')),
-			makeTable([
-				[ _('Cellular Data Usage'), _('↓ %s RX  |  ↑ %s TX  |  Total: %s').format(fmtBytes(rx), fmtBytes(tx), fmtBytes(rx + tx)) ],
-				[ _('WAN Connection'), (wanConn.Name || '-') + ' — ' + (wanConn.ConnectionStatus || '-') + ' (' + (wanConn.ConnectionType || '-') + ')' + (cell.uplink_management && cell.uplink_management.WorkMode ? ' · ' + cell.uplink_management.WorkMode : '') ],
-				[ _('WAN IPv4 / Gateway / DNS'), (wanConn.ExternalIPAddress || '-') + ' / ' + (wanConn.DefaultGateway || '-') + ' / ' + (wanConn.DNSServers || '-') ],
-				[ _('WAN IPv6 / Prefix'), (wanConn.X_CT_COM_IPv6IPAddress || '-') + (wanConn.X_CT_COM_IPv6Prefix ? ' (' + wanConn.X_CT_COM_IPv6Prefix + ')' : '') ],
-				[ _('WAN IPv6 Gateway / DNS'), (wanConn.X_CT_COM_DefaultIPv6Gateway || '-') + ' / ' + (wanConn.X_CT_COM_IPv6DNSServers || '-') ],
-				[ _('WAN Packets / Errors / Drops'), (wanStats.EthernetPacketsReceived || 0) + ' RX / ' + (wanStats.EthernetPacketsSent || 0) + ' TX · Err: ' + ((wanStats.EthernetErrorsReceived || 0) + (wanStats.EthernetErrorsSent || 0)) + ' · Drop: ' + ((wanStats.EthernetDiscardPacketsReceived || 0) + (wanStats.EthernetDiscardPacketsSent || 0)) ]
-			])
+			makeTable(usageRows)
 		]));
 
 		if (lanPorts.length) {

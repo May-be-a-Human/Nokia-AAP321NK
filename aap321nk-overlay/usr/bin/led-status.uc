@@ -105,9 +105,16 @@ function check_odu_band_state() {
 	let conn = connect();
 	if (!conn)
 		return 'green';
-	let res = conn.call('luci.odu', 'status', { cached_only: true });
-	if (!res || res.cache_miss)
-		res = conn.call('luci.odu', 'status', { force: false });
+
+	let res = null;
+	try {
+		res = conn.call('luci.odu', 'status', { cached_only: true });
+		if (!res || res.cache_miss)
+			res = conn.call('luci.odu', 'status', { force: false });
+	} catch (e) {
+		res = null;
+	}
+	conn.disconnect();
 
 	if (!res || !res.odu_detected)
 		return 'green';

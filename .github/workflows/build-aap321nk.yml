@@ -55,7 +55,8 @@ jobs:
             files/etc/uci-defaults/98-aap321nk-defaults \
             files/usr/bin/led-status.uc \
             files/usr/libexec/rpcd/luci.odu \
-            files/usr/libexec/rpcd/luci.ont
+            files/usr/libexec/rpcd/luci.ont \
+            files/usr/libexec/rpcd/luci.calls_sms
           chmod 0600 files/etc/config/odu
           mkdir -p files/etc/rc.d
           ln -sf ../init.d/mount-userdata files/etc/rc.d/S39mount-userdata
@@ -73,7 +74,7 @@ jobs:
           cp aap321nk.config .config
           make defconfig
           echo '=== selected symbols ==='
-          grep -E 'CONFIG_TARGET_(qualcommax|qualcommax_ipq50xx|qualcommax_ipq50xx_DEVICE_airtel_aap321nk)=|CONFIG_PACKAGE_(kmod-tun|kmod-wireguard|kmod-nfnetlink|kmod-nf-conntrack-netlink|kmod-sched-core|kmod-sched-cake|kmod-sched-connmark|kmod-sched-bpf|kmod-sched-flower|kmod-ifb|sqm-scripts|luci-app-sqm|iptables-nft|ip6tables-nft|iptables-mod-conntrack-extra|iptables-mod-ipopt|ipset|wpad-mbedtls|luci|luci-ssl|ucode-mod-digest|curl|irqbalance|zram-swap|usteer|luci-app-usteer|nlbwmon|luci-app-nlbwmon|vnstat2|vnstati2|luci-app-vnstat2|watchcat|luci-app-watchcat|etherwake|luci-app-wol|miniupnpd-nftables|luci-app-upnp|tcpdump|iperf3|nano|ipq-wifi-glinet_gl-b3000)=' .config
+          grep -E 'CONFIG_TARGET_(qualcommax|qualcommax_ipq50xx|qualcommax_ipq50xx_DEVICE_airtel_aap321nk)=|CONFIG_PACKAGE_(kmod-tun|kmod-wireguard|kmod-nfnetlink|kmod-nf-conntrack-netlink|kmod-sched-core|kmod-sched-cake|kmod-sched-connmark|kmod-sched-bpf|kmod-sched-flower|kmod-ifb|sqm-scripts|luci-app-sqm|iptables-nft|ip6tables-nft|iptables-mod-conntrack-extra|iptables-mod-ipopt|ipset|wpad-mbedtls|luci|luci-ssl|ucode-mod-digest|curl|irqbalance|zram-swap|usteer|luci-app-usteer|nlbwmon|luci-app-nlbwmon|vnstat2|vnstati2|luci-app-vnstat2|watchcat|luci-app-watchcat|etherwake|luci-app-wol|miniupnpd-nftables|luci-app-upnp|tcpdump|iperf3|nano|crun|kmod-ipsec|kmod-ipsec4|kmod-ipsec6|kmod-xfrm-interface|kmod-veth|ipq-wifi-glinet_gl-b3000)=' .config
 
       - name: Download sources
         shell: bash

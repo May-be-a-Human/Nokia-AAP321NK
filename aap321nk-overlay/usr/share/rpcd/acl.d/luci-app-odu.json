@@ -4,7 +4,8 @@
 		"read": {
 			"ubus": {
 				"luci.odu": [ "status" ],
-				"luci.ont": [ "status" ]
+				"luci.ont": [ "status" ],
+				"luci.calls_sms": [ "status" ]
 			},
 			"uci": [ "odu" ]
 		},

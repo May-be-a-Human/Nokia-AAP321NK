@@ -31,6 +31,17 @@
 			"acl": [ "luci-app-odu" ]
 		}
 	},
+	"admin/cellular_status/calls_sms": {
+		"title": "Calls & SMS",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "cellular/calls_sms"
+		},
+		"depends": {
+			"acl": [ "luci-app-odu" ]
+		}
+	},
 	"admin/cellular_status/settings": {
 		"title": "Settings",
 		"order": 30,

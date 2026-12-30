@@ -1,0 +1,425 @@
+#!/usr/bin/env ucode
+'use strict';
+
+import { access, popen, readfile, writefile, unlink, stdin } from 'fs';
+import { connect } from 'ubus';
+import { sha256 } from 'digest';
+import * as uci from 'uci';
+
+const URL_CACHE = '/tmp/.odu_url_cache';
+const SMS_CACHE = '/tmp/.odu_sms_cache.json';
+const SMS_CACHE_TTL = 60;
+const BRIDGE_CFG_PATHS = [
+	'/etc/odu-sms-bridge.json',
+	'/opt/odu-sms-bridge.json'
+];
+
+function b64url_esc(s) {
+	return replace(replace(replace(s, '+', '-'), '/', '_'), '=', '.');
+}
+
+function sha256_b64(str) {
+	let hex = sha256(str);
+	return b64enc(hexdec(hex));
+}
+
+function sha256_url(a, b) {
+	return b64url_esc(sha256_b64(`${a}:${b}`));
+}
+
+function run_cmd(cmd) {
+	let p = popen(cmd, 'r');
+	if (!p) return '';
+	let out = p.read('all');
+	p.close();
+	return out || '';
+}
+
+function get_cfg() {
+	let ctx = uci.cursor();
+	ctx.load('odu');
+	return {
+		mode: ctx.get('odu', 'settings', 'mode') || 'auto',
+		url: ctx.get('odu', 'settings', 'url') || '',
+		username: ctx.get('odu', 'settings', 'username') || 'admin',
+		password: ctx.get('odu', 'settings', 'password') || '',
+		poll_interval: int(ctx.get('odu', 'settings', 'poll_interval') || 10),
+		fallback_url: ctx.get('odu', 'settings', 'fallback_url') || '',
+		fallback_username: ctx.get('odu', 'settings', 'fallback_username') || '',
+		fallback_password: ctx.get('odu', 'settings', 'fallback_password') || ''
+	};
+}
+
+function normalize_url(u) {
+	if (!u) return '';
+	u = replace(trim(u), /\/+$/, '');
+	if (!match(u, /^https?:\/\//))
+		u = `https://${u}`;
+	return u;
+}
+
+function get_local_info() {
+	let route_out = run_cmd('ip route show default');
+	let m = match(route_out, /default via ([0-9.]+) dev (\S+)/);
+	return {
+		upstream_gw: m ? m[1] : '',
+		upstream_dev: m ? m[2] : ''
+	};
+}
+
+function read_json_file(path) {
+	let raw = readfile(path);
+	if (!raw) return null;
+	try { return json(raw); } catch(e) { return null; }
+}
+
+function write_json_file(path, obj) {
+	writefile(path, sprintf('%J', obj));
+}
+
+function probe_nokia(base) {
+	let res = run_cmd(`curl -sk --max-time 4 -X POST -H "Content-Type: application/x-www-form-urlencoded" -H "Referer: ${base}/web_whw/" -d '' "${base}/login_web_app.cgi?nonce" 2>/dev/null`);
+	return index(res, '"nonce"') >= 0;
+}
+
+function detect_odu_url(cfg, local_info) {
+	if (cfg.mode == 'manual') {
+		let u = normalize_url(cfg.url);
+		if (u && probe_nokia(u)) {
+			writefile(URL_CACHE, u);
+			return { url: u, used_fallback: false };
+		}
+		return { url: '', used_fallback: false };
+	}
+
+	let cached_u = trim(readfile(URL_CACHE) || '');
+	if (cached_u && probe_nokia(cached_u))
+		return { url: cached_u, used_fallback: false };
+
+	if (local_info.upstream_gw) {
+		let gw_u = `https://${local_info.upstream_gw}`;
+		if (probe_nokia(gw_u)) {
+			writefile(URL_CACHE, gw_u);
+			return { url: gw_u, used_fallback: false };
+		}
+	}
+
+	let tr = run_cmd('traceroute -n -m 3 -w 1 1.1.1.1 2>/dev/null');
+	for (let line in split(tr, '\n')) {
+		let tm = match(line, /^\s*\d+\s+([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)/);
+		if (tm) {
+			let hop_u = `https://${tm[1]}`;
+			if (hop_u != (local_info.upstream_gw ? `https://${local_info.upstream_gw}` : '') && probe_nokia(hop_u)) {
+				writefile(URL_CACHE, hop_u);
+				return { url: hop_u, used_fallback: false };
+			}
+		}
+	}
+
+	let fb = normalize_url(cfg.fallback_url || cfg.url);
+	if (fb && probe_nokia(fb)) {
+		writefile(URL_CACHE, fb);
+		return { url: fb, used_fallback: true };
+	}
+
+	unlink(URL_CACHE);
+	return { url: '', used_fallback: false };
+}
+
+function nokia_login(base, user, pass, jar) {
+	unlink(jar);
+	let n_raw = run_cmd(`curl -sk --max-time 5 -X POST -H "Content-Type: application/x-www-form-urlencoded" -H "Referer: ${base}/web_whw/" -d '' -c "${jar}" "${base}/login_web_app.cgi?nonce"`);
+	let n_obj;
+	try { n_obj = json(n_raw); } catch(e) { return { error: 'Failed to reach ODU nonce endpoint' }; }
+	if (!n_obj || !n_obj.nonce) return { error: 'Invalid ODU nonce response' };
+
+	let nonce = n_obj.nonce;
+	let rkey = n_obj.randomKey || '';
+	let iter = int(n_obj.iterations || 1);
+	let userhash = sha256_url(user, nonce);
+	let nonce_esc = b64url_esc(nonce);
+
+	let s_raw = run_cmd(`curl -sk --max-time 5 -b "${jar}" -c "${jar}" -H "Content-Type: application/x-www-form-urlencoded" -H "Referer: ${base}/web_whw/" -d "userhash=${userhash}&nonce=${nonce_esc}" "${base}/login_web_app.cgi?salt"`);
+	let s_obj;
+	try { s_obj = json(s_raw); } catch(e) { return { error: 'Failed to get ODU salt' }; }
+	let alati = s_obj?.alati || '';
+
+	let j = (iter >= 1) ? lc(sha256(`${alati}${pass}`)) : `${alati}${pass}`;
+	for (let i = 1; i < iter; i++)
+		j = lc(sha256(hexdec(j)));
+	let z = sha256_b64(`${user}:${j}`);
+	let resp = sha256_url(z, nonce);
+	let rkeyhash = sha256_url(rkey, nonce);
+
+	let rand1 = b64url_esc(b64enc(substr(hexdec(sha256(`${nonce}1`)), 0, 16)));
+	let rand2 = b64url_esc(b64enc(substr(hexdec(sha256(`${nonce}2`)), 0, 16)));
+	let body = `userhash=${userhash}&RandomKeyhash=${rkeyhash}&response=${resp}&nonce=${nonce_esc}&enckey=${rand1}&enciv=${rand2}`;
+
+	let l_raw = run_cmd(`curl -sk --max-time 5 -b "${jar}" -c "${jar}" -H "Content-Type: application/x-www-form-urlencoded" -H "Referer: ${base}/web_whw/" -d "${body}" "${base}/login_web_app.cgi"`);
+	let l_obj;
+	try { l_obj = json(l_raw); } catch(e) { return { error: 'ODU login parse error' }; }
+	if (!l_obj || l_obj.result != 0)
+		return { error: `ODU login failed (result=${l_obj?.result}, count=${l_obj?.failurecount})` };
+
+	return { ok: true, sid: l_obj.sid, token: l_obj.token };
+}
+
+function nokia_ubus(base, jar, tok, fn) {
+	let body = sprintf('{"version":1,"csrf_token":"%s","id":1,"interface":"Nokia.GenericService","service":"OAM","function":"%s","paralist":[]}', tok, fn);
+	let res = run_cmd(`curl -sk --max-time 8 -b "${jar}" -H "Origin: ${base}" -H "Referer: ${base}/web_whw/" -H "Content-Type: application/json" -d '${body}' "${base}/service_function_web_app.cgi"`);
+	try { return json(res); } catch(e) { return null; }
+}
+
+function nokia_logout(base, jar) {
+	run_cmd(`curl -sk --max-time 2 -b "${jar}" -H "Referer: ${base}/web_whw/" "${base}/login_web_app.cgi?out" >/dev/null 2>&1`);
+	unlink(jar);
+}
+
+function fetch_odu_sms(force) {
+	let now = time();
+	if (!force) {
+		let c = read_json_file(SMS_CACHE);
+		if (c && type(c.sms) == 'array' && (now - (c.cached_at || 0)) < SMS_CACHE_TTL)
+			return { ok: true, sms: c.sms, cached: true, cached_at: c.cached_at || 0 };
+	}
+
+	let cfg = get_cfg();
+	let det = detect_odu_url(cfg, get_local_info());
+	let odu_url = det.url;
+	if (!odu_url)
+		return { ok: false, error: 'Cellular ODU not detected or unreachable.' };
+
+	let user = det.used_fallback ? (cfg.fallback_username || cfg.username) : cfg.username;
+	let pass = det.used_fallback ? (cfg.fallback_password || cfg.password) : cfg.password;
+	if (!pass)
+		return { ok: false, error: 'ODU password not configured in Cellular Status Settings.' };
+
+	let jar = `/tmp/.odu_sms_jar_${now}`;
+	let auth = nokia_login(odu_url, user, pass, jar);
+	if (!auth.ok) {
+		unlink(jar);
+		return { ok: false, error: auth.error || 'ODU login failed.' };
+	}
+
+	let res = nokia_ubus(odu_url, jar, auth.token, 'GetSMSList');
+	nokia_logout(odu_url, jar);
+
+	if (!res)
+		return { ok: false, error: 'ODU SMS query failed (no valid response).' };
+	if (res.result != 0)
+		return { ok: false, error: `ODU SMS query failed (result=${res.result}).` };
+
+	let raw_list = res?.FunctionResult?.SMSList;
+	if (type(raw_list) != 'array')
+		return { ok: false, error: 'ODU returned an unexpected SMS response.' };
+
+	let sms = [];
+	for (let item in raw_list) {
+		if (type(item) != 'object')
+			continue;
+		push(sms, {
+			id: `${item.SMSID || ''}`,
+			time: `${item.SMSDateTime || ''}`,
+			peer: `${item.SMSSender || ''}`,
+			text: `${item.SMSContent || ''}`,
+			unread: (item.SMSUnread == true || item.SMSUnread == 1)
+		});
+	}
+
+	write_json_file(SMS_CACHE, {
+		cached_at: now,
+		sms: sms
+	});
+	run_cmd(`chmod 600 "${SMS_CACHE}" 2>/dev/null`);
+
+	return { ok: true, sms: sms, cached: false, cached_at: now };
+}
+
+function get_bridge_cfg() {
+	for (let path in BRIDGE_CFG_PATHS) {
+		let c = read_json_file(path);
+		if (!c || type(c) != 'object')
+			continue;
+		let url = replace(trim(`${c.url || ''}`), /\/+$/, '');
+		let password = `${c.password || ''}`;
+		if (!url || !password)
+			continue;
+		if (!match(url, /^https?:\/\/[A-Za-z0-9._:-]+(\/[A-Za-z0-9._\/-]*)?$/))
+			continue;
+		return { url: url, password: password };
+	}
+	return null;
+}
+
+function fetch_bridge_sms() {
+	let cfg = get_bridge_cfg();
+	if (!cfg)
+		return { ok: false, configured: false, error: '' };
+
+	let now = time();
+	let jar = `/tmp/.bridge_sms_jar_${now}`;
+	let payload = `/tmp/.bridge_sms_login_${now}.json`;
+	unlink(jar);
+	unlink(payload);
+
+	run_cmd(`umask 077; : > "${payload}"; chmod 600 "${payload}" 2>/dev/null`);
+	writefile(payload, sprintf('%J', { password: cfg.password }));
+
+	let login_code = trim(run_cmd(`umask 077; curl -sS --max-time 5 -o /dev/null -w '%{http_code}' -c "${jar}" -H "Content-Type: application/json" --data-binary @"${payload}" "${cfg.url}/api/login" 2>/dev/null`));
+	unlink(payload);
+	if (login_code != '204') {
+		unlink(jar);
+		return { ok: false, configured: true, error: `SIP bridge login failed (HTTP ${login_code || 'error'}).` };
+	}
+	run_cmd(`chmod 600 "${jar}" 2>/dev/null`);
+
+	let raw = run_cmd(`curl -sS --max-time 6 -b "${jar}" "${cfg.url}/api/sms?per_page=100" 2>/dev/null`);
+	unlink(jar);
+
+	let res;
+	try { res = json(raw); } catch(e) {
+		return { ok: false, configured: true, error: 'SIP bridge SMS query failed (invalid response).' };
+	}
+	if (!res || type(res.items) != 'array')
+		return { ok: false, configured: true, error: 'SIP bridge SMS query failed (unexpected response).' };
+
+	let sms = [];
+	for (let item in res.items) {
+		if (type(item) != 'object')
+			continue;
+		push(sms, {
+			id: `${item.id || ''}`,
+			time: `${item.received_at || ''}`,
+			peer: `${item.sender || ''}`,
+			text: `${item.body || ''}`,
+			unread: false
+		});
+	}
+	return { ok: true, configured: true, sms: sms, total: int(res.total || length(sms)) };
+}
+
+function detect_sip_bridge() {
+	let paths = [
+		'/opt/sip-bridge',
+		'/opt/ims-bridge',
+		'/etc/init.d/sip-bridge',
+		'/etc/init.d/ims-bridge',
+		'/etc/config/sip_bridge'
+	];
+	let found_paths = [];
+	for (let p in paths) {
+		if (access(p, 'f'))
+			push(found_paths, p);
+	}
+
+	let crun_out = trim(run_cmd('crun list -q 2>/dev/null'));
+	let containers = [];
+	if (crun_out) {
+		for (let line in split(crun_out, '\n')) {
+			let name = trim(line);
+			if (name) push(containers, name);
+		}
+	}
+
+	let sip_procs = trim(run_cmd("pgrep -fa 'sip-bridge|ims-bridge|asterisk|siproxd' 2>/dev/null"));
+	let sip_ports = trim(run_cmd("ss -H -lunpt 2>/dev/null | grep -E ':(5060|5061|5080)\\b'"));
+
+	let detected = (length(found_paths) > 0) || (length(containers) > 0) || (length(sip_procs) > 0) || (length(sip_ports) > 0);
+	return {
+		detected: detected,
+		paths: found_paths,
+		containers: containers,
+		running: (length(sip_procs) > 0) || (length(sip_ports) > 0),
+		ports: sip_ports
+	};
+}
+
+const methods = {
+	status: {
+		call: function(args) {
+			let force = !!(args && args.force);
+			let bridge = detect_sip_bridge();
+
+			let custom = read_json_file('/tmp/.sip_bridge_status.json') || read_json_file('/opt/sip-bridge/status.json') || {};
+			let bridge_calls = (type(custom.calls) == 'array') ? custom.calls : [];
+			let bridge_sms = (type(custom.sms) == 'array') ? custom.sms : [];
+
+			let conn = connect();
+			let odu = conn ? conn.call('luci.odu', 'status', { cached_only: true }) : null;
+
+			let odu_sms;
+			try {
+				odu_sms = fetch_odu_sms(force);
+			} catch (e) {
+				odu_sms = { ok: false, error: 'ODU SMS query failed.' };
+			}
+
+			let sms = [];
+			let sms_source = '';
+			let sms_error = '';
+			if (odu_sms.ok && length(odu_sms.sms || []) > 0) {
+				sms = odu_sms.sms;
+				sms_source = 'odu';
+			} else {
+				let bridge_api;
+				try {
+					bridge_api = fetch_bridge_sms();
+				} catch (e) {
+					bridge_api = { ok: false, configured: true, error: 'SIP bridge SMS query failed.' };
+				}
+
+				if (bridge_api.ok && length(bridge_api.sms || []) > 0) {
+					sms = bridge_api.sms;
+					sms_source = 'sip-bridge';
+				} else if (odu_sms.ok) {
+					sms = odu_sms.sms || [];
+					sms_source = 'odu';
+					if (bridge_api.configured && !bridge_api.ok)
+						sms_error = bridge_api.error || 'Unable to fetch SMS from SIP bridge.';
+				} else {
+					sms_error = odu_sms.error || 'Unable to fetch SMS from ODU.';
+					if (bridge.detected && length(bridge_sms) > 0) {
+						sms = bridge_sms;
+						sms_source = 'sip-bridge';
+						sms_error = '';
+					} else if (bridge_api.configured && !bridge_api.ok) {
+						sms_error = bridge_api.error || 'Unable to fetch SMS from SIP bridge.';
+					}
+				}
+			}
+
+			return {
+				bridge_detected: bridge.detected,
+				running: bridge.running,
+				paths: bridge.paths,
+				containers: bridge.containers,
+				ports: bridge.ports,
+				odu_detected: odu_sms.ok ? true : !!(odu && odu.odu_detected && !odu.error),
+				odu_features: odu?.odu_features || null,
+				sms: sms,
+				sms_source: sms_source,
+				sms_error: sms_error,
+				sms_from_cache: odu_sms.ok ? !!odu_sms.cached : false,
+				sms_cached_at: odu_sms.ok ? (odu_sms.cached_at || 0) : 0,
+				calls: bridge_calls,
+				registration: custom.registration || (bridge.running ? 'Active' : 'Stopped')
+			};
+		}
+	}
+};
+
+if (ARGV[0] == 'list') {
+	print(sprintf('%J\n', { status: { force: true } }));
+	exit(0);
+}
+if (ARGV[0] == 'call' && methods[ARGV[1]]) {
+	let stdin_raw = '';
+	try { stdin_raw = stdin.read('all'); } catch (e) {}
+	let args = {};
+	if (stdin_raw) {
+		try { args = json(stdin_raw) || {}; } catch (e) {}
+	}
+	print(sprintf('%J\n', methods[ARGV[1]].call(args)));
+	exit(0);
+}
+print('{"error":"unknown method"}\n');

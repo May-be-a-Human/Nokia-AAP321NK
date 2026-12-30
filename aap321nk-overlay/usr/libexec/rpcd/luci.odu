@@ -130,7 +130,7 @@ function write_json_file(path, obj) {
 }
 
 function probe_nokia(base) {
-	let res = run_cmd(`curl -sk --max-time 2 "${base}/login_web_app.cgi?nonce" 2>/dev/null`);
+	let res = run_cmd(`curl -sk --max-time 4 -X POST -H "Content-Type: application/x-www-form-urlencoded" -H "Referer: ${base}/web_whw/" -d '' "${base}/login_web_app.cgi?nonce" 2>/dev/null`);
 	if (index(res, '"nonce"') >= 0)
 		return true;
 	return false;
@@ -203,7 +203,7 @@ function detect_odu_url(cfg, local_info, skip_cache) {
 
 function nokia_login(base, user, pass, jar) {
 	unlink(jar);
-	let n_raw = run_cmd(`curl -sk --max-time 4 -c "${jar}" "${base}/login_web_app.cgi?nonce"`);
+	let n_raw = run_cmd(`curl -sk --max-time 4 -X POST -H "Content-Type: application/x-www-form-urlencoded" -H "Referer: ${base}/web_whw/" -d '' -c "${jar}" "${base}/login_web_app.cgi?nonce"`);
 	let n_obj;
 	try { n_obj = json(n_raw); } catch(e) { return { error: 'Failed to reach ODU nonce endpoint' }; }
 	if (!n_obj || !n_obj.nonce) return { error: 'Invalid ODU nonce response' };
@@ -214,12 +214,14 @@ function nokia_login(base, user, pass, jar) {
 	let userhash = sha256_url(user, nonce);
 	let nonce_esc = b64url_esc(nonce);
 
-	let s_raw = run_cmd(`curl -sk --max-time 4 -b "${jar}" -c "${jar}" -H "Referer: ${base}/web_whw/" -d "userhash=${userhash}&nonce=${nonce_esc}" "${base}/login_web_app.cgi?salt"`);
+	let s_raw = run_cmd(`curl -sk --max-time 4 -b "${jar}" -c "${jar}" -H "Content-Type: application/x-www-form-urlencoded" -H "Referer: ${base}/web_whw/" -d "userhash=${userhash}&nonce=${nonce_esc}" "${base}/login_web_app.cgi?salt"`);
 	let s_obj;
 	try { s_obj = json(s_raw); } catch(e) { return { error: 'Failed to get ODU salt' }; }
 	let alati = s_obj?.alati || '';
 
 	let j = (iter >= 1) ? lc(sha256(`${alati}${pass}`)) : `${alati}${pass}`;
+	for (let i = 1; i < iter; i++)
+		j = lc(sha256(hexdec(j)));
 	let z = sha256_b64(`${user}:${j}`);
 	let resp = sha256_url(z, nonce);
 	let rkeyhash = sha256_url(rkey, nonce);
@@ -245,9 +247,10 @@ function nokia_get(base, jar, tok, ep) {
 	try { return json(res); } catch(e) { return null; }
 }
 
-function nokia_ubus(base, jar, tok, fn) {
-	let body = sprintf('{"version":1,"csrf_token":"%s","id":1,"interface":"Nokia.GenericService","service":"OAM","function":"%s","paralist":[]}', tok, fn);
-	let res = run_cmd(`curl -sk --max-time 4 -b "${jar}" -H "Origin: ${base}" -H "Referer: ${base}/web_whw/" -H "Content-Type: application/json" -d '${body}' "${base}/service_function_web_app.cgi"`);
+function nokia_ubus(base, jar, tok, fn, paralist) {
+	let pl = (type(paralist) == 'array') ? sprintf('%J', paralist) : '[]';
+	let body = sprintf('{"version":1,"csrf_token":"%s","id":1,"interface":"Nokia.GenericService","service":"OAM","function":"%s","paralist":%s}', tok, fn, pl);
+	let res = run_cmd(`curl -sk --max-time 6 -b "${jar}" -H "Origin: ${base}" -H "Referer: ${base}/web_whw/" -H "Content-Type: application/json" -d '${body}' "${base}/service_function_web_app.cgi"`);
 	try { return json(res); } catch(e) { return null; }
 }
 
@@ -286,7 +289,7 @@ const methods = {
 
 			let conn = connect();
 			let local_info = get_local_info(conn);
-			let det = detect_odu_url(cfg, local_info, force);
+			let det = detect_odu_url(cfg, local_info, false);
 			let odu_url = det.url;
 
 			if (!odu_url) {
@@ -339,7 +342,7 @@ const methods = {
 				};
 			}
 
-			let sc = !force ? read_json_file(STATIC_CACHE) : null;
+			let sc = read_json_file(STATIC_CACHE);
 			let use_static = sc && sc.odu_url == odu_url && (now - (sc.cached_at || 0)) < 600;
 			let main_info, odu_features, carrier_info;
 
@@ -366,6 +369,10 @@ const methods = {
 			}
 
 			let ca_state = nokia_ubus(odu_url, jar, auth.token, 'GetCAState');
+			let du_res = nokia_ubus(odu_url, jar, auth.token, 'GetSMSList', ['DataUsage']);
+			let data_usage = null;
+			if (du_res && du_res.result == 0 && type(du_res.FunctionResult?.DataUsage) == 'object')
+				data_usage = du_res.FunctionResult.DataUsage;
 
 			let data = {
 				odu_detected: true,
@@ -379,6 +386,7 @@ const methods = {
 				local: local_info,
 				carrier: carrier_info,
 				ca_state: ca_state?.FunctionResult || null,
+				data_usage: data_usage,
 				odu_features: odu_features,
 				main: main_info,
 				device: nokia_get(odu_url, jar, auth.token, 'device_status_web_app.cgi?getroot'),
