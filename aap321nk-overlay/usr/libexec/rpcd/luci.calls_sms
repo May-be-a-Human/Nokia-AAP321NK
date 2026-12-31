@@ -372,18 +372,19 @@ const methods = {
 					sms = bridge_api.sms;
 					sms_source = 'sip-bridge';
 				} else if (odu_sms.ok) {
+					// ODU answered successfully with an empty list: keep the ODU
+					// result and do not let a stale/unreachable SIP bridge config
+					// surface as an error over it.
 					sms = odu_sms.sms || [];
 					sms_source = 'odu';
-					if (bridge_api.configured && !bridge_api.ok)
-						sms_error = bridge_api.error || 'Unable to fetch SMS from SIP bridge.';
 				} else {
+					// ODU is the primary direct source, so its error takes
+					// precedence over any SIP bridge fallback error.
 					sms_error = odu_sms.error || 'Unable to fetch SMS from ODU.';
 					if (bridge.detected && length(bridge_sms) > 0) {
 						sms = bridge_sms;
 						sms_source = 'sip-bridge';
 						sms_error = '';
-					} else if (bridge_api.configured && !bridge_api.ok) {
-						sms_error = bridge_api.error || 'Unable to fetch SMS from SIP bridge.';
 					}
 				}
 			}
