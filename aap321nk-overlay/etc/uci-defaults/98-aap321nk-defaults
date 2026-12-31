@@ -71,6 +71,9 @@ commit luci
 set uhttpd.main.max_requests='50'
 set uhttpd.main.http_keepalive='30'
 commit uhttpd
+
+set irqbalance.irqbalance.enabled='1'
+commit irqbalance
 EOF
 
 exit 0

@@ -1,0 +1,18 @@
+{
+	"luci-theme-nokialumia": {
+		"description": "Grant read access to CPU, memory, thermal, and system telemetry for NoCI theme header pills",
+		"read": {
+			"ubus": {
+				"system": [ "info", "board" ],
+				"file": [ "read" ],
+				"uci": [ "changes" ]
+			},
+			"file": {
+				"/proc/stat": [ "read" ],
+				"/proc/meminfo": [ "read" ],
+				"/sys/class/thermal/thermal_zone0/temp": [ "read" ],
+				"/sys/class/thermal/thermal_zone*/temp": [ "read" ]
+			}
+		}
+	}
+}

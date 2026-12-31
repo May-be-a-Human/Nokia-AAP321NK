@@ -1,0 +1,55 @@
+#!/bin/sh /etc/rc.common
+# Runs early in Mainline boot; bumps /configs/handoff.ack on the vendor "cfg" UBI volume.
+# The stock-side hook uses that counter as proof the hand-off landed: unchanged => the fire
+# hung the TZ / Mainline never reached userspace => auto-disarm instead of looping.
+# Baked into the AAP321NK image so reflashing slot A cannot remove the ack writer.
+START=00
+
+klog() {
+	[ -w /dev/kmsg ] && echo "handoff-ack: $*" > /dev/kmsg
+}
+
+boot() {
+	local m d u own=0 mnt ack new
+
+	m=$(awk -F'"' '$2=="cfg" { sub("mtd","",$1); sub(":.*","",$1); print $1; exit }' /proc/mtd)
+	[ -n "$m" ] || { klog "no cfg partition"; return 0; }
+
+	for u in /sys/class/ubi/ubi[0-9]*; do
+		[ -r "$u/mtd_num" ] || continue
+		[ "$(cat "$u/mtd_num")" = "$m" ] && { d=${u##*/ubi}; break; }
+	done
+
+	if [ -z "$d" ]; then
+		d=$(ubiattach -m "$m" 2>/dev/null | sed -n 's/.*UBI device number \([0-9]*\).*/\1/p')
+		[ -n "$d" ] || { klog "ubiattach mtd$m failed"; return 0; }
+		own=1
+	fi
+
+	mnt=/tmp/.handoff-cfg
+	mkdir -p "$mnt" || { klog "cannot create mountpoint"; [ "$own" = 1 ] && ubidetach -d "$d" 2>/dev/null; return 0; }
+
+	if ! mount -t ubifs "ubi${d}:cfg" "$mnt" 2>/dev/null &&
+	   ! mount -t ubifs "ubi${d}_0" "$mnt" 2>/dev/null; then
+		klog "mount ubi${d}:cfg failed"
+		rmdir "$mnt" 2>/dev/null
+		[ "$own" = 1 ] && ubidetach -d "$d" 2>/dev/null
+		return 0
+	fi
+
+	ack=$(tr -dc 0-9 < "$mnt/handoff.ack" 2>/dev/null)
+	ack=${ack:-0}
+	new=$((ack + 1))
+	if printf '%s\n' "$new" > "$mnt/handoff.ack.new" 2>/dev/null &&
+	   sync && mv -f "$mnt/handoff.ack.new" "$mnt/handoff.ack" 2>/dev/null && sync; then
+		klog "bumped to $new"
+	else
+		rm -f "$mnt/handoff.ack.new" 2>/dev/null
+		klog "failed to update handoff.ack"
+	fi
+
+	umount "$mnt" 2>/dev/null
+	rmdir "$mnt" 2>/dev/null
+	[ "$own" = 1 ] && ubidetach -d "$d" 2>/dev/null
+	return 0
+}

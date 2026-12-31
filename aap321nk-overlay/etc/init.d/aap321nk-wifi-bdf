@@ -1,0 +1,167 @@
+#!/bin/sh /etc/rc.common
+# First-boot read-only extraction of vendor Wi-Fi BDFs from the Stock slot's wifi_fw UBI volume.
+# START=09 runs before S10boot's kmodloader loads ath11k_ahb, so the driver probes with the
+# vendor BDFs on the very first Mainline boot (no extra reboot required).
+
+START=09
+
+FWROOT=/lib/firmware/ath11k
+MP=/tmp/mnt-wififw
+BACKUP=/root/bdf-backup
+MARK=/etc/aap321nk-wifi-bdf.done
+
+klog() {
+	[ -w /dev/kmsg ] && echo "aap321nk-wifi-bdf: $*" > /dev/kmsg
+}
+
+mtd_by_name() {
+	awk -F'"' -v n="$1" '$2==n { sub("mtd","",$1); sub(":.*","",$1); print $1; exit }' /proc/mtd
+}
+
+ubi_of_mtd() {
+	for u in /sys/class/ubi/ubi[0-9]*; do
+		[ -r "$u/mtd_num" ] || continue
+		[ "$(cat "$u/mtd_num")" = "$1" ] && { echo "${u##*/ubi}"; return 0; }
+	done
+	return 1
+}
+
+stage_bdf() {
+	local a b
+	[ -f "$1" ] || return 1
+	cp -f "$1" "$2/board.bin.new" 2>/dev/null || return 1
+	a=$(md5sum "$1" | awk '{print $1}')
+	b=$(md5sum "$2/board.bin.new" | awk '{print $1}')
+	if [ -z "$a" ] || [ "$a" != "$b" ]; then
+		rm -f "$2/board.bin.new" 2>/dev/null
+		return 1
+	fi
+	return 0
+}
+
+D=""; V=""; BLOCK=""; CREATED=0; ATTACHED=0; MOUNTED=0
+cleanup() {
+	[ "$MOUNTED" = 1 ] && umount "$MP" 2>/dev/null
+	# ubiblock create/remove both take the UBI volume node (/dev/ubiX_Y), not /dev/ubiblockX_Y.
+	[ "$CREATED" = 1 ] && [ -n "$BLOCK" ] && ubiblock --remove "/dev/ubi$BLOCK" 2>/dev/null
+	[ "$ATTACHED" = 1 ] && [ -n "$D" ] && ubidetach -d "$D" 2>/dev/null
+	rmdir "$MP" 2>/dev/null
+	MOUNTED=0; BLOCK=""; CREATED=0; ATTACHED=0
+	return 0
+}
+
+boot() {
+	local part m x tag f d ok
+
+	if [ -f "$MARK" ] &&
+	   [ -f "$FWROOT/IPQ5018/hw1.0/board.bin" ] &&
+	   [ -f "$FWROOT/QCN6122/hw1.0/board.bin" ]; then
+		return 0
+	fi
+	if [ ! -d "$FWROOT/IPQ5018/hw1.0" ] || [ ! -d "$FWROOT/QCN6122/hw1.0" ]; then
+		klog "firmware directories missing"
+		return 0
+	fi
+
+	# Stock slot is "rootfs_1" in the Mainline DTB on this active-slot-B unit; scan both names
+	# so the script also works if the slot labels are reversed.
+	for part in rootfs_1 rootfs; do
+		m=$(mtd_by_name "$part")
+		[ -n "$m" ] || continue
+		if D=$(ubi_of_mtd "$m"); then
+			ATTACHED=0
+		else
+			D=$(ubiattach -m "$m" 2>/dev/null | sed -n 's/.*UBI device number \([0-9]*\).*/\1/p')
+			if [ -z "$D" ]; then
+				D=""
+				continue
+			fi
+			ATTACHED=1
+		fi
+		V=""
+		for x in /sys/class/ubi/ubi${D}_*; do
+			[ -r "$x/name" ] || continue
+			[ "$(cat "$x/name")" = "wifi_fw" ] && { V=${x##*_}; break; }
+		done
+		[ -n "$V" ] && break
+		[ "$ATTACHED" = 1 ] && { ubidetach -d "$D" 2>/dev/null; ATTACHED=0; }
+		D=""
+	done
+
+	[ -n "$D" ] && [ -n "$V" ] || { cleanup; return 0; }
+
+	mkdir -p "$MP" || { klog "cannot create mountpoint"; cleanup; return 0; }
+	BLOCK="${D}_${V}"
+	if ubiblock --create "/dev/ubi${BLOCK}" >/dev/null 2>&1; then
+		CREATED=1
+	else
+		klog "ubiblock --create /dev/ubi${BLOCK} failed"
+	fi
+	if mount -t squashfs -o ro "/dev/ubiblock${BLOCK}" "$MP" 2>/dev/null; then
+		MOUNTED=1
+	elif mount -t ubifs -o ro "ubi${BLOCK}" "$MP" 2>/dev/null; then
+		MOUNTED=1
+	else
+		klog "could not mount ubi${BLOCK}"
+		cleanup
+		return 0
+	fi
+
+	V24="$MP/bdwlan.b24"
+	V60="$MP/qcn6122/bdwlan.b60"
+	if [ ! -f "$V24" ] || [ ! -f "$V60" ]; then
+		klog "vendor BDF files missing in wifi_fw"
+		cleanup
+		return 0
+	fi
+
+	if ! mkdir -p "$BACKUP" 2>/dev/null; then
+		klog "cannot create backup directory"
+		cleanup
+		return 0
+	fi
+	if [ ! -f "$BACKUP/.originals-saved" ]; then
+		ok=1
+		for tag in 5g 24g; do
+			[ "$tag" = 5g ] && d="$FWROOT/QCN6122/hw1.0" || d="$FWROOT/IPQ5018/hw1.0"
+			for f in board.bin board-2.bin; do
+				[ -f "$d/$f" ] || continue
+				[ -f "$BACKUP/$tag.$f" ] || cp -f "$d/$f" "$BACKUP/$tag.$f" 2>/dev/null || ok=0
+			done
+		done
+		[ "$ok" = 1 ] && touch "$BACKUP/.originals-saved" 2>/dev/null
+	fi
+
+	# Stage and verify both radios before replacing anything.
+	if ! stage_bdf "$V60" "$FWROOT/QCN6122/hw1.0"; then
+		klog "5 GHz BDF staging failed"
+		cleanup
+		return 0
+	fi
+	if ! stage_bdf "$V24" "$FWROOT/IPQ5018/hw1.0"; then
+		klog "2.4 GHz BDF staging failed"
+		rm -f "$FWROOT/QCN6122/hw1.0/board.bin.new" 2>/dev/null
+		cleanup
+		return 0
+	fi
+
+	if ! mv -f "$FWROOT/QCN6122/hw1.0/board.bin.new" "$FWROOT/QCN6122/hw1.0/board.bin" 2>/dev/null; then
+		klog "5 GHz BDF commit failed"
+		rm -f "$FWROOT/QCN6122/hw1.0/board.bin.new" "$FWROOT/IPQ5018/hw1.0/board.bin.new" 2>/dev/null
+		cleanup
+		return 0
+	fi
+	if ! mv -f "$FWROOT/IPQ5018/hw1.0/board.bin.new" "$FWROOT/IPQ5018/hw1.0/board.bin" 2>/dev/null; then
+		klog "2.4 GHz BDF commit failed"
+		rm -f "$FWROOT/IPQ5018/hw1.0/board.bin.new" 2>/dev/null
+		cleanup
+		return 0
+	fi
+	rm -f "$FWROOT/QCN6122/hw1.0/board-2.bin" "$FWROOT/IPQ5018/hw1.0/board-2.bin" 2>/dev/null
+	sync
+	touch "$MARK" 2>/dev/null
+	sync
+	klog "vendor BDFs installed"
+	cleanup
+	return 0
+}

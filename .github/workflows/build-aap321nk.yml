@@ -51,6 +51,9 @@ jobs:
           mkdir -p files
           cp -a aap321nk-overlay/. files/
           chmod +x files/etc/init.d/led-status files/etc/init.d/mount-userdata \
+            files/etc/init.d/aap321nk-wifi-bdf \
+            files/etc/init.d/aap321nk-wifi-init \
+            files/etc/init.d/handoff-ack \
             files/etc/uci-defaults/97-sysupgrade-guard \
             files/etc/uci-defaults/98-aap321nk-defaults \
             files/usr/bin/led-status.uc \
@@ -62,6 +65,9 @@ jobs:
           ln -sf ../init.d/mount-userdata files/etc/rc.d/S39mount-userdata
           ln -sf ../init.d/mount-userdata files/etc/rc.d/K90mount-userdata
           ln -sf ../init.d/led-status files/etc/rc.d/S95led-status
+          ln -sf ../init.d/aap321nk-wifi-bdf files/etc/rc.d/S09aap321nk-wifi-bdf
+          ln -sf ../init.d/aap321nk-wifi-init files/etc/rc.d/S98aap321nk-wifi-init
+          ln -sf ../init.d/handoff-ack files/etc/rc.d/S00handoff-ack
 
       - name: Configure pinned feeds
         run: |
